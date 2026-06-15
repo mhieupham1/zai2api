@@ -1,0 +1,28 @@
+curl 'https://no8xfe.captcha-open-southeast.aliyuncs.com/' \
+  -H 'accept: */*' \
+  -H 'accept-language: vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5' \
+  -H 'content-type: application/x-www-form-urlencoded; charset=UTF-8' \
+  -H 'origin: https://chat.z.ai' \
+  -H 'priority: u=1, i' \
+  -H 'sec-ch-ua: "Chromium";v="148", "Google Chrome";v="148", "Not/A)Brand";v="99"' \
+  -H 'sec-ch-ua-mobile: ?0' \
+  -H 'sec-ch-ua-platform: "macOS"' \
+  -H 'sec-fetch-dest: empty' \
+  -H 'sec-fetch-mode: cors' \
+  -H 'sec-fetch-site: cross-site' \
+  -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36' \
+  --data-raw 'AccessKeyId=LTAI5tSEBwYMwVKAQGpxmvTd&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Format=JSON&Timestamp=2026-06-14T07%3A58%3A16Z&Version=2023-03-05&Action=VerifyCaptchaV3&SceneId=didk33e0&CertifyId=frLaQd7NMu&CaptchaVerifyParam=%7B%22sceneId%22%3A%22didk33e0%22%2C%22certifyId%22%3A%22frLaQd7NMu%22%2C%22deviceToken%22%3A%22U0dfV0VCIzM3OTVkMjgyNDJhMTE2MTliYzI1Zjc4NmY4NGU1M2Q0LWgtMTc4MTE1NTU4MDI5MS02OGQ3OGEwOGJmZDI0Zjc3OGI4NjMwOGZlMGUyMTI5MiNGblpZL1ZXVjhoa2lZOWtXSUtuMkZLd2ZSOVFraTRGbytscnpaNk03V1BJczB1MUdNOTFqRTl5TDJaZ0J3bzc3ZnpOckZ3Vm1pQmtxTzlGeG9PRFBkdHBqRlVnV3JSdWNDQ3NLWVd2MTIrT3UvakFnQk1MUHhtNEdnOVRzYXRNNUhhR2lEcVgrdWFJK0M4YjZuWTF0VzhoZklDeEdyZUxsdHMyTGlHeVpiK1hNaDljc1BsRHhmaGhQM0RGUHF6enc5cTN3WWhqRTZKTWdCOHZDQlhVd1VKRzkreTdYNHdoVnRzU01xa1RjRDFrc25JRTdEZ0o1M0poWEVYZlBUYXR1Zittd2Q2eFBnSCtHaDNjYURkSlIvR0RMakYva1dUN1VFRURWT0xHb0FKRCt6dTNtMzdla08zMHJrYnVFQTZ1d1ZrZk5BTVE1VzA3SWZrVUJuYmZHSngrVUFYYTF4YnNKS1dRQ2RPcmpEMHdXK2ppM2QwRFRqejhIQk8xbndvUk9XUVpWUHZXSzZrRDVGcHZrTmdWZE02TC85VXpQSC9OdEdjQUZMbmJCZmRldFoxSHZPVVF6RDJhS3k5MEFCVzgvalZSYjFBZ1VVdG5GTG05a2piOFYxWlJHa05PY3BvK2lwZ2llcVM2WnFLSmpXT2dSKzNXb2NYZkNvY2k0dHJ5Q2FqaktrazBQTW5DUG1JRzBHVXFEVWhRM2E1ZG95Uk1mTVE5SDVmSDBQY3lUOXVXTXNtWU9hN2NlSENwa1lISW9saE1zRkNrTXE3U2xHVHhaOVgrazBiTnJSb25NVWpUSHJRTTgzbUxZOEhDQzhZdUFkeDNVV2R1S0NSa0RhUnhINyt1eSs4RmU0eks2NU1hQUd0NjMwMmt0TmZmQ05aRVU2ckd0RC9Tc2hlUytxYThhUHNtM1VVWWtYb1JTbDhFd1pmU0hwTXBPNVlYaHV1TWxNSWhZNmEvYnpGU1lSTXpjcXdZNk5yNDFVR2hOcnlRL2kvdW9kSXc3NVM5L1R1Z2JtajBBWjhYclhRTUkzZ0w0R2xnekRSNWNaZFpqWEZpN2I1dE5CMlVYU2ZKMHNld3JyMXhTN1BZWUhTZ2c4QldQdkVQWkttdXEvOGIySUJZeExmU3BMUjdTbWFCOXQvdmoxT3prY29ZT0t4dz0jNjEwI2NjYTI0MDc5ZjNkM2FjOTJmYjg1NWQ0MmM2N2FjMzk0%22%2C%22data%22%3A%22JRMlgg02DgRAeAITewRNEFMJeUIaMSRKQD9nZE9SBcNZeVKqE7IZfSJlPI9oLiMn4UxnB2hTE3CRqcMBqoM%2F2ZxJ6ls7X3EKAkX0dnk9SVkLIjsRQx5KYc9CDp9sc171QzC2H9x6XRwzTYwyRGlAzTOSSJsIwS140l6RYWAii7cIng9gMW9rBk1bZ39drEMMwWsVCwBLKT5GKRNBx3WtCX8XfuRppDdrzYZfBXsKAcEfdFJTEAK2JjielQAQZ2Q6PTgFbl9kMGc%3D%22%7D&SignatureNonce=a079f57d-0326-450d-ad15-fc8238137b5d&Signature=SXUyEKgysQ69GaLZSdSsIRm9xVo%3D'
+
+  response: '{
+    "RequestId": "8239BD40-4EA3-4A6F-A369-F71157105331",
+    "Message": "success",
+    "HttpStatusCode": 200,
+    "Code": "Success",
+    "Success": true,
+    "Result": {
+        "securityToken": "6oOo7e72nA61uVLiZVKiLYqF1m9rOno3vEIPJKaL7KLxCJqb1UBwRpl4p7EcFTgdr86o9pfdn932Lo0c0fPPE9jPcqaflqbQLZQdX2rYd/8bhnqhIpC7SnRlIxGPsqvX",
+        "VerifyCode": "T001",
+        "VerifyResult": true,
+        "certifyId": "frLaQd7NMu"
+    }
+}'
