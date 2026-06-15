@@ -110,171 +110,236 @@ HOOK_SCRIPT = r"""
 
 
 class ZaiSession:
+    """Capture-and-replay strategy.
+
+    Mỗi request /v1/* tạo 1 BrowserContext mới, type placeholder để frontend
+    giải captcha → intercept /completions → đọc captcha_verify_param → đóng
+    context → tự POST /completions qua httpx với prompt thật + signature mới.
+
+    Lý do dùng fresh context mỗi request: persistent context bị Aliyun
+    Captcha SDK đánh dấu sau vài lần solve liên tiếp → captcha bị reject.
+    """
+
     def __init__(self, headless: bool = True):
         self.headless = headless
         self.playwright = None
         self.browser = None
-        self.context = None
-        self.page = None
         self.lock = asyncio.Lock()
-        self.queue: asyncio.Queue | None = None
 
     async def start(self):
         self.playwright = await async_playwright().start()
         self.browser = await self.playwright.chromium.launch(headless=self.headless)
-        self.context = await self.browser.new_context(user_agent=USER_AGENT)
-        await self.context.add_cookies([{
-            "name": "token", "value": zai_client.BEARER,
-            "domain": "chat.z.ai", "path": "/",
-            "httpOnly": False, "secure": True, "sameSite": "Lax",
-        }])
-        self.page = await self.context.new_page()
-        await self.page.expose_function("__zaiPushChunk", self._push_chunk)
-        await self.page.add_init_script(HOOK_SCRIPT)
-
-        def _on_console(msg):
-            text = msg.text
-            if "[zai-hook]" in text:
-                print(f"[browser] {text}", flush=True)
-
-        self.page.on("console", _on_console)
-        await self._warm()
-        print("[zai] session ready")
-
-    async def _warm(self):
-        await self.page.goto("https://chat.z.ai/", wait_until="domcontentloaded")
-        await self.page.wait_for_selector("#chat-input", timeout=20000)
+        print("[zai] browser ready", flush=True)
 
     async def stop(self):
         if self.browser:
-            await self.browser.close()
-        if self.playwright:
-            await self.playwright.stop()
-
-    def _push_chunk(self, chunk: str):
-        if self.queue is not None:
-            self.queue.put_nowait(chunk)
-
-    async def chat_stream(self, prompt: str):
-        """Stream z.ai SSE chunks for `prompt`.
-
-        Strategy: in-flight body swap.
-          1. Browser types a 1-char placeholder into chat-input (avoids the
-             "long text becomes file" UI behavior).
-          2. Page generates a real /api/v2/chat/completions request (with a
-             fresh, single-use captcha_verify_param + valid x-signature).
-          3. Our route handler intercepts BEFORE z.ai sees it, replaces the
-             user message + signature_prompt with the real (potentially huge)
-             prompt, recomputes x-signature, then continue_()s the request.
-          4. Response stream is teed by HOOK_SCRIPT and pumped to our queue.
-        """
-        await self.lock.acquire()
-        try:
-            self.queue = asyncio.Queue()
             try:
-                await self._warm()
-            except Exception as e:
-                print(f"[zai] warm failed, retrying once: {e}")
-                await self._warm()
+                await self.browser.close()
+            except Exception:
+                pass
+        if self.playwright:
+            try:
+                await self.playwright.stop()
+            except Exception:
+                pass
 
-            print(f"[zai] real prompt ({len(prompt)} chars): {prompt[:120]!r}", flush=True)
+    async def _capture_captcha(self) -> dict:
+        """Open fresh context, type "_", intercept /completions, return captcha + metadata.
 
-            from urllib.parse import urlparse, parse_qs
+        Retry 1 lần nếu page load không thấy #chat-input (network glitch hoặc
+        z.ai phục vụ trang trắng tạm thời). Trên fail cuối, screenshot ra
+        /tmp/zai_capture_fail.png để debug.
+        """
+        from urllib.parse import urlparse, parse_qs
 
-            # Instrument ALL z.ai POSTs during this turn so we can see whether the
-            # placeholder "_" is persisted via a separate request (e.g. saving the
-            # user message into the chat) before /completions is called.
-            placeholder = "_"
-            trace_reqs = os.environ.get("ZAI_TRACE_REQS") == "1"
+        last_err: Exception | None = None
+        for attempt in range(2):
+            context = await self.browser.new_context(user_agent=USER_AGENT)
+            await context.add_cookies([{
+                "name": "token", "value": zai_client.BEARER,
+                "domain": "chat.z.ai", "path": "/",
+                "httpOnly": False, "secure": True, "sameSite": "Lax",
+            }])
+            page = await context.new_page()
 
-            def _on_request(req):
-                if not trace_reqs:
-                    return
-                if req.method != "POST" or "chat.z.ai/api" not in req.url:
-                    return
-                pd = req.post_data or ""
-                path = urlparse(req.url).path
-                has_ph = placeholder in pd and len(pd) < 4000
-                print(
-                    f"[zai][req] POST {path} bytes={len(pd)} "
-                    f"placeholder_in_body={'yes' if has_ph else 'no'}",
-                    flush=True,
-                )
+            captured: dict = {}
+            captured_event = asyncio.Event()
 
-            if trace_reqs:
-                self.page.on("request", _on_request)
-
-            async def swap(route):
+            async def on_route(route):
                 req = route.request
                 if "/api/v2/chat/completions" not in req.url:
-                    await route.continue_()
+                    try:
+                        await route.continue_()
+                    except Exception:
+                        pass
                     return
                 try:
                     body = json.loads(req.post_data or "{}")
-                except Exception as e:
-                    print(f"[zai] swap: bad post_data: {e}", flush=True)
-                    await route.continue_()
-                    return
-
-                dump_path = os.environ.get("ZAI_BODY_DUMP")
-                if dump_path:
+                except Exception:
                     try:
-                        with open(dump_path, "w") as f:
-                            f.write(json.dumps(body, ensure_ascii=False, indent=2))
-                        print(f"[zai] body dumped to {dump_path} (keys={list(body.keys())})", flush=True)
-                    except Exception as e:
-                        print(f"[zai] body dump err: {e}", flush=True)
-
-                msgs = body.get("messages") or []
-                if msgs and isinstance(msgs[-1], dict):
-                    msgs[-1]["content"] = prompt
-                body["signature_prompt"] = prompt
-
+                        await route.continue_()
+                    except Exception:
+                        pass
+                    return
+                if not body.get("captcha_verify_param"):
+                    try:
+                        await route.continue_()
+                    except Exception:
+                        pass
+                    return
                 qs = parse_qs(urlparse(req.url).query)
-                ts = int(qs.get("timestamp", ["0"])[0])
-                req_id = qs.get("requestId", [""])[0]
-                user_id = qs.get("user_id", [""])[0]
-                new_sig = zai_client.compute_signature(req_id, ts, user_id, prompt)
+                captured["captcha"] = body["captcha_verify_param"]
+                captured["chat_id"] = body.get("chat_id")
+                captured["timestamp"] = qs.get("timestamp", [""])[0]
+                captured["requestId"] = qs.get("requestId", [""])[0]
+                captured["user_id"] = qs.get("user_id", [""])[0]
+                captured["query"] = {k: v[0] for k, v in qs.items()}
+                captured["body"] = body
+                captured_event.set()
+                try:
+                    await route.abort()
+                except Exception:
+                    pass
 
-                headers = dict(req.headers)
-                headers["x-signature"] = new_sig
-                new_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
-                has_captcha = "captcha_verify_param" in body
+            try:
+                await page.route("**/api/v2/chat/completions*", on_route)
+                await page.goto("https://chat.z.ai/", wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_selector("#chat-input", timeout=30000)
+                await page.click("#chat-input")
+                await page.fill("#chat-input", "_")
+                await page.press("#chat-input", "Enter")
+                await asyncio.wait_for(captured_event.wait(), timeout=30)
+                return captured
+            except Exception as e:
+                last_err = e
                 print(
-                    f"[zai] swap: prompt={len(prompt)}c, sig={new_sig[:16]}, "
-                    f"captcha={'yes' if has_captcha else 'no'}",
+                    f"[zai] capture attempt {attempt+1}/2 failed: {type(e).__name__}: {e}",
                     flush=True,
                 )
-                await route.continue_(post_data=new_body, headers=headers)
-
-            await self.page.route("**/api/v2/chat/completions*", swap)
-            try:
-                await self.page.click("#chat-input")
-                await self.page.fill("#chat-input", "_")
-                await self.page.press("#chat-input", "Enter")
-                print("[zai] enter pressed (placeholder), awaiting stream...", flush=True)
-
-                chunk_count = 0
-                while True:
+                if attempt == 1:
                     try:
-                        chunk = await asyncio.wait_for(self.queue.get(), timeout=180)
-                    except asyncio.TimeoutError:
-                        print(f"[zai] chunk timeout after {chunk_count} chunks", flush=True)
-                        break
-                    if chunk == "__DONE__":
-                        print(f"[zai] stream done ({chunk_count} chunks)", flush=True)
-                        break
-                    chunk_count += 1
-                    if chunk_count <= 3:
-                        print(f"[zai] chunk #{chunk_count}: {chunk[:200]!r}", flush=True)
-                    yield chunk
+                        await page.screenshot(path="/tmp/zai_capture_fail.png", full_page=True)
+                        print("[zai] screenshot saved: /tmp/zai_capture_fail.png", flush=True)
+                    except Exception:
+                        pass
+                    try:
+                        url = page.url
+                        title = await page.title()
+                        print(f"[zai] failed page url={url!r} title={title!r}", flush=True)
+                    except Exception:
+                        pass
             finally:
-                await self.page.unroute("**/api/v2/chat/completions*", swap)
-                if trace_reqs:
-                    self.page.remove_listener("request", _on_request)
-        finally:
-            self.queue = None
-            self.lock.release()
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+
+        raise RuntimeError(f"capture_captcha failed after retries: {last_err}")
+
+    async def chat_stream(self, prompt: str):
+        """Stream z.ai SSE chunks for `prompt` via capture-and-replay."""
+        async with self.lock:
+            print(f"[zai] real prompt ({len(prompt)} chars): {prompt[:120]!r}", flush=True)
+
+            captured = await self._capture_captcha()
+            print(
+                f"[zai] captcha captured ts={captured['timestamp']} "
+                f"req={captured['requestId'][:8]} chat={captured['chat_id']}",
+                flush=True,
+            )
+
+            body = json.loads(json.dumps(captured["body"]))
+            msgs = body.get("messages") or []
+            if msgs and isinstance(msgs[-1], dict):
+                msgs[-1]["content"] = prompt
+            # Prefill: when tools are active, open a <tool_call> block on the
+            # assistant turn so GLM is forced to continue with the JSON instead
+            # of a chatty preamble ("Để tôi xem..."). The opening tag lives in
+            # the prefill, so the model's output starts at the JSON body —
+            # the parser's naked-JSON path picks it up; the trailing
+            # </tool_call> is swallowed as an orphan close.
+            if "<tool_call>" in prompt:
+                msgs.append({"role": "assistant", "content": "<tool_call>\n"})
+            body["signature_prompt"] = prompt
+            body["id"] = str(uuid.uuid4())
+            body["current_user_message_id"] = str(uuid.uuid4())
+            body["current_user_message_parent_id"] = str(uuid.uuid4())
+
+            ts = int(captured["timestamp"])
+            req_id = captured["requestId"]
+            user_id = captured["user_id"]
+            sig = zai_client.compute_signature(req_id, ts, user_id, prompt)
+
+            query = dict(captured["query"])
+            headers = {
+                "accept": "*/*",
+                "accept-language": "en-US",
+                "authorization": f"Bearer {zai_client.BEARER}",
+                "content-type": "application/json",
+                "origin": "https://chat.z.ai",
+                "referer": f"https://chat.z.ai/c/{captured.get('chat_id', '')}",
+                "user-agent": USER_AGENT,
+                "x-fe-version": "prod-fe-1.1.46",
+                "x-region": "overseas",
+                "x-signature": sig,
+            }
+
+            print(f"[zai] replay POST sig={sig[:16]}…", flush=True)
+            raw_tap_path = os.environ.get("ZAI_RAW_TAP")
+            raw_tap = open(raw_tap_path, "a") if raw_tap_path else None
+            if raw_tap:
+                raw_tap.write(f"\n===== prompt={prompt[:200]!r} =====\n")
+                raw_tap.flush()
+            async with httpx.AsyncClient(timeout=180) as client:
+                async with client.stream(
+                    "POST",
+                    "https://chat.z.ai/api/v2/chat/completions",
+                    params=query,
+                    headers=headers,
+                    json=body,
+                ) as resp:
+                    print(f"[zai] replay HTTP {resp.status_code}", flush=True)
+                    if resp.status_code != 200:
+                        text = (await resp.aread()).decode("utf-8", errors="replace")
+                        print(f"[zai] replay err: {text[:500]}", flush=True)
+                        if raw_tap:
+                            raw_tap.close()
+                        return
+                    chunk_count = 0
+                    answer_buf: list[str] = []
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        chunk_count += 1
+                        if chunk_count <= 3:
+                            print(f"[zai] chunk #{chunk_count}: {line[:200]!r}", flush=True)
+                        if raw_tap and line.startswith("data: "):
+                            try:
+                                obj = json.loads(line[6:])
+                                d = obj.get("data") or {}
+                                if isinstance(d, dict) and d.get("phase") == "answer":
+                                    delta = d.get("delta_content") or ""
+                                    if delta:
+                                        answer_buf.append(delta)
+                                        raw_tap.write(delta)
+                                        raw_tap.flush()
+                            except Exception:
+                                pass
+                        yield line + "\n\n"
+                    print(f"[zai] stream done ({chunk_count} lines)", flush=True)
+                    if raw_tap:
+                        full_answer = "".join(answer_buf)
+                        has_tool = "<tool_call>" in full_answer
+                        raw_tap.write(
+                            f"\n----- end (answer_len={len(full_answer)} "
+                            f"has_tool_call={has_tool}) -----\n"
+                        )
+                        raw_tap.close()
+                        print(
+                            f"[zai] answer_len={len(full_answer)} "
+                            f"has_tool_call={has_tool}",
+                            flush=True,
+                        )
 
 
 # ---------- Tool calling: prompt template + parser ----------
@@ -334,6 +399,64 @@ def build_tool_system_prompt(tools: list[dict]) -> str:
 
 # Match a complete <tool_call>...</tool_call> block (DOTALL so newlines inside JSON work)
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+# GLM-5.1 sometimes emits a raw {"name": ..., "arguments": ...} object instead of
+# wrapping it in <tool_call>. Detect that so the call still routes correctly.
+NAKED_TOOL_START = re.compile(r'\{\s*"name"\s*:')
+
+
+def _scan_balanced_json(s: str, start: int) -> int:
+    """Return index AFTER the matching `}` for the JSON object at s[start]='{',
+    or -1 if incomplete (or invalid up to current point). Tracks string + escape state."""
+    if start >= len(s) or s[start] != '{':
+        return -1
+    depth = 0
+    i = start
+    in_string = False
+    escape = False
+    while i < len(s):
+        ch = s[i]
+        if escape:
+            escape = False
+        elif in_string:
+            if ch == '\\':
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        i += 1
+    return -1
+
+
+def _is_partial_naked_tool(s: str) -> bool:
+    """True if `s` could grow into `{<ws>"name"<ws>:` (used to hold back partial tails)."""
+    if not s.startswith('{'):
+        return False
+    i = 1
+    while i < len(s) and s[i] in ' \t\n\r':
+        i += 1
+    if i >= len(s):
+        return True
+    target = '"name"'
+    j = 0
+    while i < len(s) and j < len(target):
+        if s[i] != target[j]:
+            return False
+        i += 1
+        j += 1
+    if i >= len(s):
+        return True
+    while i < len(s) and s[i] in ' \t\n\r':
+        i += 1
+    return i >= len(s) or s[i] == ':'
 
 
 def messages_to_prompt(messages: list[dict], tools: list[dict] | None) -> str:
@@ -482,11 +605,24 @@ class ContentStreamParser:
             think_idx = self.buf.find(self.THINK_OPEN)
             close_idx = self.buf.find(self.THINK_CLOSE)
             tool_idx = self.buf.find(self.TOOL_OPEN) if self.has_tools else -1
+            # Orphan </tool_call>: with assistant prefill the opening tag lives in
+            # the prompt, so the model's output ends with a lone closing tag after
+            # the JSON. Swallow it like an orphan </think>.
+            tool_close_idx = self.buf.find(self.TOOL_CLOSE) if self.has_tools else -1
+            # Naked JSON fallback: GLM-5.1 sometimes emits {"name":..,"arguments":..}
+            # without the <tool_call> wrapper. Scan for that pattern when tools enabled.
+            naked_idx = -1
+            if self.has_tools:
+                m = NAKED_TOOL_START.search(self.buf)
+                if m:
+                    naked_idx = m.start()
 
             indices = [(i, kind) for i, kind in [
                 (think_idx, "think"),
                 (tool_idx, "tool"),
+                (naked_idx, "naked_tool"),
                 (close_idx, "orphan_close"),
+                (tool_close_idx, "orphan_tool_close"),
             ] if i != -1]
             if not indices:
                 # Hold back enough chars that a partial </think> at the tail won't leak
@@ -516,6 +652,42 @@ class ContentStreamParser:
 
             if first_kind == "orphan_close":
                 self.buf = self.buf[len(self.THINK_CLOSE):]
+                continue
+
+            if first_kind == "orphan_tool_close":
+                self.buf = self.buf[len(self.TOOL_CLOSE):]
+                continue
+
+            if first_kind == "naked_tool":
+                end = _scan_balanced_json(self.buf, 0)
+                if end == -1:
+                    return  # JSON not complete yet, wait for more chunks
+                inner = self.buf[:end]
+                try:
+                    call = json.loads(inner)
+                except json.JSONDecodeError:
+                    yield ("text", inner)
+                    self.buf = self.buf[end:]
+                    continue
+                if not (isinstance(call, dict)
+                        and "name" in call and "arguments" in call):
+                    yield ("text", inner)
+                    self.buf = self.buf[end:]
+                    continue
+                name = call.get("name", "")
+                args = call.get("arguments", {})
+                if not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                self.buf = self.buf[end:]
+                tc = {
+                    "index": self.index,
+                    "id": "call_" + uuid.uuid4().hex[:24],
+                    "type": "function",
+                    "function": {"name": name, "arguments": args},
+                }
+                self.index += 1
+                self.had_tool_call = True
+                yield ("tool_call", tc)
                 continue
 
             # tool_call
