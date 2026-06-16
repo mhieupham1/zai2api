@@ -27,6 +27,8 @@ Một thí nghiệm reverse-engineer **chat.z.ai** (chatbot GLM-5.1 / GLM-5 củ
 
 6. **Anthropic-compatible endpoint**: `POST /v1/messages` cho Claude Code và bất kỳ client Anthropic nào.
 
+7. **OpenAI Responses endpoint**: `POST /v1/responses` cho Codex CLI (convert `input`/`instructions`/`tools` → prompt, trả về sequence event chuẩn Responses API).
+
 ## Cấu trúc thư mục
 
 ```
@@ -38,7 +40,9 @@ lab-zai/
 │   ├── 02-zai-tech-stack.md
 │   ├── 03-signature-crack.md
 │   ├── 04-captcha-analysis.md
-│   └── 05-server-architecture.md
+│   ├── 05-server-architecture.md
+│   ├── 06-usage.md
+│   └── 07-roadmap.md
 ├── src/                     # Code production
 │   ├── zai_client.py        # Library: signature + body builder
 │   └── zai_server.py        # FastAPI server (OpenAI + Anthropic)

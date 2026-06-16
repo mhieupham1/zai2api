@@ -56,58 +56,6 @@ def debug(label: str, payload):
         s = str(payload)[:2000]
     print(f"[debug] {label}: {s}", flush=True)
 
-HOOK_SCRIPT = r"""
-(() => {
-  if (window.__zaiHookInstalled) return;
-  window.__zaiHookInstalled = true;
-  console.log('[zai-hook] installing fetch hook');
-
-  const origFetch = window.fetch;
-  window.fetch = async function (input, init) {
-    const url = typeof input === 'string' ? input : (input && input.url) || '';
-    if (url.includes('/api/v2/chat/completions')) {
-      console.log('[zai-hook] intercepting', url.substring(0, 80));
-    }
-    const resp = await origFetch.apply(this, arguments);
-
-    if (url.includes('/api/v2/chat/completions')) {
-      console.log('[zai-hook] resp status', resp.status, 'has body', !!resp.body);
-      if (!resp.body) {
-        try { window.__zaiPushChunk('__DONE__'); } catch (e) {}
-        return resp;
-      }
-      const [a, b] = resp.body.tee();
-      (async () => {
-        const reader = a.getReader();
-        const decoder = new TextDecoder();
-        let total = 0;
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-              console.log('[zai-hook] stream done, total bytes', total);
-              window.__zaiPushChunk('__DONE__');
-              break;
-            }
-            total += value.byteLength;
-            window.__zaiPushChunk(decoder.decode(value, { stream: true }));
-          }
-        } catch (e) {
-          console.log('[zai-hook] stream error', e && e.message);
-          try { window.__zaiPushChunk('__DONE__'); } catch (_) {}
-        }
-      })();
-      return new Response(b, {
-        status: resp.status,
-        statusText: resp.statusText,
-        headers: resp.headers,
-      });
-    }
-    return resp;
-  };
-})();
-"""
-
 
 class ZaiSession:
     """Capture-and-replay strategy.
@@ -350,22 +298,29 @@ TOOL_SYSTEM_TEMPLATE = """You have access to the following tools. Use them when 
 
 # Tool call format (CRITICAL — follow exactly)
 
-When you decide to call a tool, your ENTIRE response must be a single XML block in this exact form:
+To call a tool, emit a block in this exact form:
 
 <tool_call>
 {{"name": "<tool_name>", "arguments": {{<json arguments>}}}}
 </tool_call>
 
+You MAY write one short sentence of explanation before the block, but you MUST
+then emit the <tool_call> block in the SAME response. Never end your turn with
+only an explanation when a tool is needed — an explanation by itself does nothing
+and the user's request will stall. If you say you are about to do something,
+include the <tool_call> that actually does it, right after.
+
 # Examples
 
 User asks: "What's the weather in Tokyo?"
-Correct response (and ONLY this — no other text):
+Correct response:
 <tool_call>
 {{"name": "get_weather", "arguments": {{"city": "Tokyo"}}}}
 </tool_call>
 
 User asks: "Add 3 and 5"
-Correct response:
+Correct response (a short preamble is allowed, but the block is REQUIRED):
+Let me add those.
 <tool_call>
 {{"name": "add", "arguments": {{"a": 3, "b": 5}}}}
 </tool_call>
@@ -374,7 +329,7 @@ Correct response:
 - Open with literally `<tool_call>` and close with literally `</tool_call>`. Do not use parentheses, code fences, or any other wrapper.
 - Do NOT write `({{"name": ...}})`, `\\\\boxed{{...}}`, or any other format.
 - `arguments` MUST be valid JSON matching the tool's parameter schema.
-- To call multiple tools in one turn, emit multiple <tool_call> blocks back-to-back with no text between them.
+- To call multiple tools in one turn, emit multiple <tool_call> blocks back-to-back.
 - After tool results are returned to you, continue the conversation normally without any <tool_call> wrapper.
 - If no tool is needed, answer the user directly with no <tool_call> block.
 """

@@ -12,16 +12,16 @@ playwright install chromium
 
 ## Cập nhật JWT bearer
 
-Token JWT của tài khoản z.ai hardcode trong `src/zai_client.py` biến `BEARER`. Khi token hết hạn:
+Secret đọc từ file `.env` (xem `.env.example`). Lần đầu: `cp .env.example .env` rồi điền. Khi token hết hạn:
 
 1. Mở `chat.z.ai` đăng nhập bằng Google
 2. F12 → Application → Cookies → `chat.z.ai` → copy giá trị cookie `token`
-3. Paste vào `src/zai_client.py`:
-   ```python
-   BEARER = "eyJhbGc...new..."
+3. Cập nhật `.env`:
+   ```
+   ZAI_BEARER=eyJhbGc...new...
    ```
 
-`USER_ID` cũng nằm trong file đó — chỉ cần đổi nếu bạn dùng tài khoản khác (decode JWT body sẽ thấy field `id`).
+`ZAI_USER_ID` cũng nằm trong `.env` — chỉ cần đổi nếu bạn dùng tài khoản khác (decode JWT body sẽ thấy field `id`).
 
 ## Chạy server
 
@@ -118,10 +118,10 @@ Restart Claude Code.
 ## Troubleshoot
 
 **`[!] chat-input not found — token may be expired`**
-→ JWT hết hạn. Capture lại token từ browser, update `BEARER` trong `zai_client.py`.
+→ JWT hết hạn. Capture lại token từ browser, update `ZAI_BEARER` trong `.env`.
 
 **`FRONTEND_CAPTCHA_REQUIRED` / `verify_failed`**
-→ Captcha bị flag. Reload page (server tự `_warm()` mỗi request rồi). Nếu vẫn lỗi: chạy headed mode xem có CAPTCHA popup yêu cầu giải tay không.
+→ Captcha bị flag. Server mở fresh context mỗi request rồi (capture-and-replay). Nếu vẫn lỗi: chạy headed mode xem có CAPTCHA popup yêu cầu giải tay không.
 
 **Stream rất chậm**
 → Mỗi prompt có overhead 5-10s vì Playwright phải reload page. Để giảm: bỏ `_warm()` trong `chat_stream`, chấp nhận rủi ro session bị "stuck" ở message cũ.

@@ -10,28 +10,28 @@ File: `src/zai_server.py`
 Codex client
     │  POST /v1/responses  { model, instructions, input, tools, stream }
     ▼
-responses_endpoint()                              [zai_server.py:1577]
+responses_endpoint()                              [zai_server.py:1757]
     │ 1. Parse body
-    │ 2. responses_input_to_messages()            [zai_server.py:1126]
+    │ 2. responses_input_to_messages()            [zai_server.py:1305]
     │    Responses-API input → chat-style messages
-    │ 3. responses_tools_to_chat_tools()          [zai_server.py:1186]
+    │ 3. responses_tools_to_chat_tools()          [zai_server.py:1365]
     │    Flat tool schema → nested OpenAI tool schema
-    │ 4. messages_to_prompt()                     [zai_server.py:339]
+    │ 4. messages_to_prompt()                     [zai_server.py:469]
     │    Collapse messages + tools thành 1 prompt string
-    │ 5. Stream → responses_stream()              [zai_server.py:1483]
+    │ 5. Stream → responses_stream()              [zai_server.py:1662]
     │    Non-stream → drain rồi build response object
     ▼
-ZaiSession.chat_stream(prompt)                    [zai_server.py:158]
-    │ Playwright browser → chat.z.ai
-    │ - Type placeholder "_" vào #chat-input
-    │ - Browser tự gen captcha + signature, fire /api/v2/chat/completions
-    │ - Route handler swap body.messages[-1].content = real prompt
-    │ - Recompute x-signature
-    │ - Tee SSE response qua queue
+ZaiSession.chat_stream(prompt)                    [zai_server.py:239]
+    │ Capture-and-replay (KHÔNG gõ prompt thật vào UI):
+    │ - _capture_captcha(): fill "_" vào #chat-input, route handler
+    │   bắt /completions lấy captcha + metadata rồi route.abort()
+    │ - swap body.messages[-1].content = prompt thật
+    │ - compute_signature(req_id, ts, user_id, prompt)
+    │ - POST lại bằng httpx, stream SSE response trả về
     ▼
 Z.ai SSE chunks (phase=thinking | answer | other)
     ▼
-ResponsesStreamBuilder                            [zai_server.py:1209]
+ResponsesStreamBuilder                            [zai_server.py:1388]
     │ Build sequence event chuẩn Responses-API
     ▼
 SSE → Codex client
@@ -39,7 +39,7 @@ SSE → Codex client
 
 ## 1. Nhận request — `responses_endpoint`
 
-Vị trí: `zai_server.py:1577`
+Vị trí: `zai_server.py:1757`
 
 Đọc các trường:
 - `model` (default `glm-5.1`)
@@ -50,7 +50,7 @@ Vị trí: `zai_server.py:1577`
 
 ## 2. Convert `input` + `instructions` → messages — `responses_input_to_messages`
 
-Vị trí: `zai_server.py:1126`
+Vị trí: `zai_server.py:1305`
 
 | Input shape | Output |
 |---|---|
@@ -63,7 +63,7 @@ Vị trí: `zai_server.py:1126`
 
 ## 3. Convert tools — `responses_tools_to_chat_tools`
 
-Vị trí: `zai_server.py:1186`
+Vị trí: `zai_server.py:1365`
 
 Responses-API dùng schema phẳng:
 ```json
@@ -77,9 +77,9 @@ Chuyển sang OpenAI Chat Completions schema lồng:
 
 ## 4. Build prompt — `messages_to_prompt`
 
-Vị trí: `zai_server.py:339`
+Vị trí: `zai_server.py:469`
 
-Gộp messages thành 1 string với section header. Nếu có tools, inject `TOOL_SYSTEM_TEMPLATE` (`zai_server.py:282`) làm system block đầu tiên.
+Gộp messages thành 1 string với section header. Nếu có tools, inject `TOOL_SYSTEM_TEMPLATE` (`zai_server.py:347`) làm system block đầu tiên.
 
 ```
 [System instructions]
@@ -100,9 +100,9 @@ Gộp messages thành 1 string với section header. Nếu có tools, inject `TO
 
 ## 5a. Streaming branch — `responses_stream`
 
-Vị trí: `zai_server.py:1483`
+Vị trí: `zai_server.py:1662`
 
-Khởi tạo `ResponsesStreamBuilder` (`zai_server.py:1209`) — quản lý state:
+Khởi tạo `ResponsesStreamBuilder` (`zai_server.py:1388`) — quản lý state:
 - `response_id`, `created`, `model`
 - `output_index`, `seq` (sequence_number tự tăng)
 - `reasoning_started`, `reasoning_item_id`, `reasoning_acc`
@@ -124,7 +124,7 @@ Gọi `session.chat_stream(prompt)` → đọc SSE chunks từ z.ai. Mỗi chunk
 
 ### Tách text vs tool_call — `ContentStreamParser`
 
-Vị trí: `zai_server.py:419`
+Vị trí: `zai_server.py:549`
 
 `phase=answer` có thể chứa `<tool_call>{...}</tool_call>` xen kẽ text. Parser ăn từng chunk, tách thành tuple `(kind, value)` với `kind` là `text` | `reasoning` | `tool_call`. Cần buffer vì `<tool_call>` có thể bị cắt giữa 2 chunk.
 
@@ -198,35 +198,28 @@ Cùng endpoint, khi `stream == False`:
 
 ## 6. Backend Z.ai bridge — `ZaiSession.chat_stream`
 
-Vị trí: `zai_server.py:158`
+Vị trí: `zai_server.py:239` (capture tại `_capture_captcha`, `zai_server.py:146`)
 
-Vì z.ai gắn captcha (Aliyun V3) + x-signature, không gọi thẳng API được. Strategy: in-flight body swap.
+Vì z.ai gắn captcha (Aliyun V3) + x-signature, không gọi thẳng API được. Strategy: **capture-and-replay** — browser chỉ dùng để lấy `captcha_verify_param`, còn request thật thì tự replay bằng httpx.
 
-1. Browser headless type placeholder `"_"` vào `#chat-input` (string ngắn để tránh UI biến thành file)
-2. Browser tự generate captcha + signature, fire `POST /api/v2/chat/completions`
-3. Playwright route handler intercept BEFORE z.ai backend nhận:
-   - Replace `body.messages[-1].content` = real prompt
-   - Replace `body.signature_prompt` = real prompt
-   - Recompute `x-signature` bằng `zai_client.compute_signature(req_id, ts, user_id, prompt)`
-   - `route.continue_(post_data=new_body, headers={..., x-signature: new_sig})`
-4. Hook script (`HOOK_SCRIPT`) tee response stream qua `__zaiPushChunk` → `asyncio.Queue`
-5. `chat_stream()` yield chunks từ queue cho đến khi gặp `__DONE__`
+1. `_capture_captcha()` mở fresh context (inject cookie `token` từ JWT), goto `chat.z.ai`, type placeholder `"_"` vào `#chat-input` rồi Enter.
+2. Route handler bắt `POST /api/v2/chat/completions` do browser fire:
+   - Lấy `captcha_verify_param` + query metadata (`requestId`, `timestamp`, `user_id`, `chat_id`)
+   - `route.abort()` — request placeholder **không bao giờ gửi đi thật**
+3. `chat_stream()` nhận captcha đã capture, dựng body mới:
+   - `body.messages[-1].content` = real prompt
+   - `body.signature_prompt` = real prompt
+   - Compute `x-signature` bằng `zai_client.compute_signature(req_id, ts, user_id, prompt)`
+   - Nếu prompt chứa `<tool_call>`, prefill thêm `{role: assistant, content: "<tool_call>\n"}`
+4. POST lại bằng `httpx.AsyncClient.stream()` thẳng tới `chat.z.ai/api/v2/chat/completions` với captcha + signature mới.
+5. `chat_stream()` yield từng SSE line từ response của httpx.
 
 Concurrency: dùng `asyncio.Lock` để chỉ 1 prompt chạy 1 lần (browser không support parallel).
 
-## ⚠ Bug đang gặp
+> Lưu ý: `HOOK_SCRIPT` (`window.fetch` hook + `resp.body.tee()` + `__zaiPushChunk` → queue) là tàn dư của strategy UI-automation cũ, **không còn được inject** ở flow nào — dead code.
 
-Log gần nhất (15-06-2026) cho thấy: dù prompt thật được swap vào body và x-signature mới được compute, response của z.ai vẫn xử lý placeholder `"_"` thay vì prompt thật. Mọi câu hỏi đều bị model trả lời về "user sent an underscore".
+## Ghi chú lịch sử: bug "underscore placeholder"
 
-```
-[zai] real prompt (35 chars): '[User]\nsay hi in one short sentence'
-[zai] swap: prompt=35c, sig=3de100314df39528, captcha=yes
-[zai] chunk #1: '..."The user provided a single underscore"...'   ← sai
-```
+Strategy cũ (in-flight body swap qua `route.continue_()`) từng dính bug: dù swap prompt vào body, z.ai vẫn trả lời về placeholder `"_"`. Strategy capture-and-replay hiện tại tránh được vì request placeholder bị `route.abort()` ngay, rồi replay một request hoàn toàn mới với prompt thật.
 
-Giả thuyết: frontend z.ai save user message qua endpoint khác (vd `/api/v1/chats/{id}/messages`) trước khi gọi `/completions`. Backend dùng message đã save thay vì `body.messages`. Swap chỉ touch `/completions` nên message gốc `"_"` vẫn được dùng.
-
-Hướng debug:
-1. `ZAI_TRACE_REQS=1 python src/zai_server.py` → log mọi POST `chat.z.ai/api/*` trước `/completions`
-2. Nếu phát hiện endpoint save riêng → intercept luôn endpoint đó để swap content
-3. Hoặc bỏ Playwright UI, gọi thẳng `/completions` từ Python (cần solve captcha programmatically — khó)
+Nếu vẫn gặp triệu chứng model trả lời về `"_"` với code hiện tại, nguyên nhân **không còn là** body bị bỏ qua nữa — cần kiểm tra response thật của httpx replay (bật `ZAI_RAW_TAP=/path` để dump answer stream ra file, xem `zai_server.py:288`).

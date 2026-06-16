@@ -4,6 +4,8 @@
 
 ## Sơ đồ
 
+Strategy hiện tại là **capture-and-replay**: dùng browser chỉ để lấy `captcha_verify_param` (thứ duy nhất không sinh được bằng Python), rồi tự replay request bằng httpx với prompt thật + signature tự tính.
+
 ```
 ┌─────────────┐
 │ Cline /     │  OpenAI or Anthropic format
@@ -16,6 +18,7 @@
                                    │                  │
                                    │  /v1/chat/...    │ (OpenAI)
                                    │  /v1/messages    │ (Anthropic)
+                                   │  /v1/responses   │ (OpenAI Responses)
                                    └────────┬─────────┘
                                             │
                                             │ messages_to_prompt()
@@ -23,40 +26,27 @@
                                    ┌──────────────────┐
                                    │  ZaiSession      │
                                    │  (singleton)     │
-                                   │                  │
-                                   │  - Playwright    │
-                                   │  - 1 page open   │
-                                   │  - asyncio.Lock  │
+                                   │  asyncio.Lock    │
                                    └────────┬─────────┘
                                             │
-                                            │ page.fill("#chat-input", prompt)
-                                            │ page.press("#chat-input", "Enter")
+                       ┌────────────────────┴────────────────────┐
+                       │ STEP 1: _capture_captcha()               │
+                       │ - fresh context + token cookie           │
+                       │ - goto chat.z.ai, fill "#chat-input"="_" │
+                       │ - route handler bắt /completions:        │
+                       │     lấy captcha + query metadata          │
+                       │     rồi route.abort() (KHÔNG gửi đi)     │
+                       └────────────────────┬────────────────────┘
+                                            │ captcha, requestId,
+                                            │ timestamp, user_id
                                             ▼
-                                   ┌──────────────────┐
-                                   │  chat.z.ai page  │
-                                   │  (real frontend) │
-                                   │                  │
-                                   │  - Solves        │
-                                   │    Aliyun        │
-                                   │    captcha       │
-                                   │  - Computes      │
-                                   │    x-signature   │
-                                   │  - Sends real    │
-                                   │    request       │
-                                   └────────┬─────────┘
-                                            │
-                                            │ window.fetch hooked
-                                            │ resp.body.tee()
-                                            ▼
-                                   ┌──────────────────┐
-                                   │  __zaiPushChunk  │
-                                   │  (Python <- JS)  │
-                                   └────────┬─────────┘
-                                            │
-                                            ▼
-                                   ┌──────────────────┐
-                                   │  asyncio.Queue   │
-                                   └────────┬─────────┘
+                       ┌─────────────────────────────────────────┐
+                       │ STEP 2: replay bằng httpx                │
+                       │ - body.messages[-1].content = prompt thật│
+                       │ - compute_signature(req,ts,uid,prompt)   │
+                       │ - POST chat.z.ai/api/v2/chat/completions │
+                       │ - stream SSE response trả về             │
+                       └────────────────────┬────────────────────┘
                                             │
                                             │ translate_stream()
                                             ▼
@@ -67,23 +57,17 @@
 
 ### `ZaiSession`
 
-Persistent Chromium session.
+Giữ 1 Chromium browser dùng chung, mở context mới cho mỗi lần capture.
 
-- 1 browser, 1 context (cookie `token` injected từ JWT bearer của bạn), 1 page open `chat.z.ai`.
-- `asyncio.Lock` đảm bảo 1 prompt/lượt — vì page chỉ có 1 chat-input.
-- `_warm()` reload page trước mỗi prompt để get fresh chat session.
+- `asyncio.Lock` đảm bảo 1 prompt/lượt — browser không chạy song song được.
+- `_capture_captcha()`: mở fresh context (inject cookie `token` từ JWT), goto `chat.z.ai`, fill `"#chat-input"` bằng placeholder `"_"` rồi Enter. Một route handler bắt request `/api/v2/chat/completions` để **lấy `captcha_verify_param` + query metadata (requestId, timestamp, user_id)**, sau đó `route.abort()` — request placeholder không bao giờ được gửi đi thật. Retry 1 lần nếu không thấy `#chat-input`.
+- `chat_stream()`: nhận captcha đã capture, swap `body.messages[-1].content` thành prompt thật, tự tính `x-signature` bằng `compute_signature()`, rồi POST lại bằng httpx và stream SSE trả về.
 
-### `HOOK_SCRIPT` (JS injected)
+### Vì sao capture-and-replay (không phải UI automation)
 
-```js
-const [a, b] = resp.body.tee();
-// a → drain qua __zaiPushChunk → Python queue
-// b → trả lại page để UI render bình thường
-```
+Browser chỉ cần thiết cho đúng một thứ: `captcha_verify_param` của Aliyun V3 (cần `AccessKeySecret` server-side để sinh — xem `04-captcha-analysis.md`). Mọi thứ khác (`x-signature`, body) Python tự dựng được. Nên thay vì gõ prompt thật vào UI rồi hook stream về, server lấy captcha ra rồi replay request thẳng bằng httpx — đơn giản và ít điểm gãy hơn.
 
-`tee()` là Streams API — split ReadableStream thành 2 stream độc lập, không buffer toàn bộ. Nhờ đó:
-- Python nhận chunk realtime
-- Page UI vẫn hoạt động (z.ai không phát hiện gì lạ)
+> Lưu ý: trong code còn `HOOK_SCRIPT` (hook `window.fetch` + `resp.body.tee()` + `__zaiPushChunk`) từ strategy UI-automation cũ. Hiện **không được inject** ở flow nào — là dead code, sẽ dọn sau.
 
 ### `messages_to_prompt(messages, tools)`
 
@@ -155,10 +139,15 @@ Trả `glm-5.1` để client biết tên model.
 - Stream: SSE named events Anthropic
 - Non-stream: trả `{type: "message", content: [...]}` với content blocks
 
+### `POST /v1/responses` (OpenAI Responses)
+- Dùng cho Codex CLI. Convert `input` + `instructions` → messages, `tools` (flat schema) → chat tools, rồi build prompt như các endpoint khác.
+- Stream: SSE sequence event chuẩn Responses API (`response.output_item.added`, `output_text.delta`, `function_call_arguments.delta`...).
+- Non-stream: drain stream → build response object với `output[]`.
+
 ## Limit hiện tại
 
 - **Concurrency = 1**: lock toàn cục. Multi-user phải tách thành browser pool.
 - **Image input**: chưa support — cần reverse upload endpoint của z.ai.
 - **Native z.ai tools** (web_search, deep_research): có thể gọi qua `mcp_servers` field nhưng chưa expose ra OpenAI/Anthropic API.
-- **Account JWT**: hardcode trong `zai_client.py`. Hết hạn phải re-login Google → cập nhật manual.
+- **Account JWT**: đọc từ `.env` (`ZAI_BEARER`). Hết hạn phải re-login Google → cập nhật `.env` manual.
 - **Rate limit của z.ai**: không có queue/retry, request fail thì fail.

@@ -16,12 +16,16 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import sys
 import time
 import uuid
 from datetime import datetime, timezone
 
 import requests
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # ---- crypto ----
 SECRET = "key-@@@@)))()((9))-xxxx&&&%%%%%"
@@ -36,10 +40,10 @@ def compute_signature(request_id: str, timestamp_ms: int, user_id: str, prompt: 
     return hmac.new(inner_key.encode(), msg.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-# ---- session config (replace BEARER when expired) ----
-BEARER = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6ImIzMzZhZTQ0LWY1MmEtNDg2Yy05NzU5LWIzN2E5NjU1NDM5NyIsImVtYWlsIjoibWhpZXVwaGFtMUBnbWFpbC5jb20ifQ.AC_KPiDqQSX3UBbKURSwxPVbVH3K6BZhPyH-uB1prKnStWDBdcZUZHoQwygxyc-_DyGohBrR6Cbj9EO9ZUP2oA"
-USER_ID = "b336ae44-f52a-486c-9759-b37a96554397"
-DEFAULT_CAPTCHA = "eyJjZXJ0aWZ5SWQiOiJmckxhUWQ3Tk11Iiwic2NlbmVJZCI6ImRpZGszM2UwIiwiaXNTaWduIjp0cnVlLCJzZWN1cml0eVRva2VuIjoiNm9PbzdlNzJuQTYxdVZMaVpWS2lMWXFGMW05ck9ubzN2RUlQSkthTDdLTHhDSnFiMVVCd1JwbDRwN0VjRlRnZHI4Nm85cGZkbjkzMkxvMGMwZlBQRTlqUGNxYWZscWJRTFpRZFgycllkLzhiaG5xaElwQzdTblJsSXhHUHNxdlgifQ=="
+# ---- session config (set these in .env; see .env.example) ----
+BEARER = os.environ.get("ZAI_BEARER", "")
+USER_ID = os.environ.get("ZAI_USER_ID", "")
+DEFAULT_CAPTCHA = os.environ.get("ZAI_CAPTCHA", "")
 
 URL = "https://chat.z.ai/api/v2/chat/completions"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"

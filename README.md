@@ -44,7 +44,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
 
-# Cập nhật BEARER token trong src/zai_client.py (lấy từ DevTools sau khi login z.ai)
+# Tạo .env từ template rồi điền ZAI_BEARER (lấy từ DevTools sau khi login z.ai)
+cp .env.example .env
 python src/zai_server.py
 ```
 
@@ -55,8 +56,31 @@ Server chạy ở `http://localhost:8088`.
 - `GET /v1/models` — list model
 - `POST /v1/chat/completions` — OpenAI-compatible (Cline, Cursor, Continue)
 - `POST /v1/messages` — Anthropic-compatible (Claude Code)
+- `POST /v1/responses` — OpenAI Responses API (Codex CLI)
 
-Xem `docs/usage.md` để biết cách plug vào từng client.
+Xem `docs/06-usage.md` để biết cách plug vào từng client.
+
+## Hai chế độ sử dụng
+
+Server tự phân loại theo request, không cần chạy 2 instance riêng:
+
+| Chế độ | Khi nào | Độ tin cậy |
+|---|---|---|
+| **Chat thuần** | Request KHÔNG gửi `tools` (hỏi đáp, viết code dán tay qua IDE) | Ổn định |
+| **Tool calling** | Request CÓ gửi `tools` (agent tự code: Codex, Claude Code agent mode, Cline) | Hên xui — xem giới hạn dưới |
+
+### ⚠ Giới hạn tool calling
+
+API gốc `chat.z.ai/api/v2/chat/completions` là **chat thuần, không có tool calling native**. Server giả lập tool call bằng prompt engineering: inject system prompt dạy model in ra `<tool_call>{...}</tool_call>`, rồi parse ngược khỏi stream thành `tool_calls` chuẩn.
+
+Cách này **không đáng tin** cho client agentic vì:
+
+1. **GLM-5.1 không follow format `<tool_call>` ổn định** — đây là giới hạn của model, không vượt qua được bằng prompt. Đôi khi model nhả preamble ("Để tôi xem cấu trúc dự án...") rồi quên emit block tool call → agent đứng im vì không có tool nào để thực thi.
+2. **Prefill `<tool_call>\n` không cứu được** — z.ai không honor prefill ổn định, model vẫn có thể bỏ qua.
+
+Đã thử cải thiện: gỡ mâu thuẫn trong `TOOL_SYSTEM_TEMPLATE` (trước đây bắt "ENTIRE response phải là 1 block duy nhất", xung đột với chỉ thị "gửi preamble trước" của Codex → giờ cho phép preamble nhưng bắt buộc kèm block). Có tăng tỉ lệ hit nhưng **vẫn hên xui**, không đảm bảo cho production agentic.
+
+**Khuyến nghị:** dùng server này cho chat / hỏi đáp / viết code dán tay. Với agent tự code, tool calling chỉ ở mức thử nghiệm — retry hoặc phrasing prompt rõ "use the tool to..." giúp tăng hit rate.
 
 ## Quá trình reverse engineering tóm tắt
 
@@ -71,6 +95,6 @@ Chi tiết ở `docs/reverse-engineering.md`.
 
 ## Cảnh báo
 
-- `BEARER` JWT là JWT thật của tài khoản — **đừng commit lên public repo**
+- `ZAI_BEARER` trong `.env` là JWT thật của tài khoản — `.env` đã ignore trong `.gitignore`, **đừng commit lên public repo**. Chỉ commit `.env.example` (placeholder).
 - File `captures/curl*.txt` chứa cookies + JWT, đã ignore trong `.gitignore`
 - Dùng cho mục đích học tập / cá nhân; vi phạm ToS của z.ai nếu deploy public.
