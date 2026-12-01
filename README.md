@@ -1,6 +1,6 @@
 # lab-zai
 
-Reverse-engineer chat.z.ai (GLM-5.1) and expose nó như local API server tương thích OpenAI + Anthropic.
+Reverse-engineer chat.z.ai (GLM-5.4 / GLM-5.3) and expose nó như local API server tương thích OpenAI + Anthropic.
 
 ## Dự án có gì
 
@@ -8,8 +8,9 @@ Reverse-engineer chat.z.ai (GLM-5.1) and expose nó như local API server tươn
 lab-zai/
 ├── src/                          # Code production
 │   ├── zai_client.py             # Tự sinh x-signature, gọi API thuần
-│   ├── zai_server.py             # FastAPI server: /v1/chat/completions + /v1/messages
-│   └── verify_signature.py       # Test vector — xác nhận signature crack đúng
+│   └── zai_server.py             # FastAPI server: /v1/chat/completions + /v1/messages
+│
+├── fill_env.py                   # Parse DevTools curl capture -> .env (refresh token)
 │
 ├── experiments/                  # Script khám phá, không dùng cho production
 │   ├── playwright_capture.py     # Dùng Playwright bắt captcha_verify_param
@@ -42,14 +43,34 @@ lab-zai/
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-playwright install chromium
 
-# Tạo .env từ template rồi điền ZAI_BEARER (lấy từ DevTools sau khi login z.ai)
-cp .env.example .env
+# Real Chrome is required for the captcha: bundled headless Chromium gets
+# flagged (Aliyun puzzle slider), real Chrome (channel="chrome") passes.
+# Install Chrome, or point ZAI_BROWSER_CHANNEL at another Chromium channel.
+
+# 1) Login chat.z.ai in your browser, DevTools -> any chat.z.ai request ->
+#    "Copy as cURL" -> save to a file, then:
+python fill_env.py captures/curl.txt     # writes .env
+# 2) Start the server
 python src/zai_server.py
 ```
 
 Server chạy ở `http://localhost:8088`.
+
+### Session & captcha
+
+- `ZAI_BEARER` là JWT ~1 giờ. Server tự persist token mà browser rotate được,
+  nhưng khi hết hạn bạn cần capture lại: `python fill_env.py <curl-file>`.
+- Nếu tài khoản hết hạn mà chưa capture lại, server tự chuyển sang **guest
+  session** (model `glm-5.3-flash`) để endpoint vẫn chạy.
+- Mỗi request: Chromium mở page chat.z.ai (đóng dialog, chọn model), gõ
+  placeholder, bắt `captcha_verify_param` rồi abort, sau đó replay qua httpx
+  với prompt thật + signature tự tính. Captcha là one-shot; reject thì capture
+  lại (tối đa `ZAI_CAPTCHA_RETRIES`, mặc định 3).
+- Model: `glm-5.4`, `glm-5.3-flash`, `glm-5.3` — tên cũ (`glm-5.1`, `GLM-5.1`,
+  `x-preview-l`) tự map sang `glm-5.3`.
+- Env tuỳ chọn: `ZAI_HEADLESS=0` (xem browser), `ZAI_BROWSER_CHANNEL`,
+  `ZAI_CAPTURE_TIMEOUT`, `ZAI_CAPTCHA_RETRIES`.
 
 ## Endpoints
 
@@ -75,7 +96,7 @@ API gốc `chat.z.ai/api/v2/chat/completions` là **chat thuần, không có too
 
 Cách này **không đáng tin** cho client agentic vì:
 
-1. **GLM-5.1 không follow format `<tool_call>` ổn định** — đây là giới hạn của model, không vượt qua được bằng prompt. Đôi khi model nhả preamble ("Để tôi xem cấu trúc dự án...") rồi quên emit block tool call → agent đứng im vì không có tool nào để thực thi.
+1. **GLM không follow format `<tool_call>` ổn định** — đây là giới hạn của model, không vượt qua được bằng prompt. Đôi khi model nhả preamble ("Để tôi xem cấu trúc dự án...") rồi quên emit block tool call → agent đứng im vì không có tool nào để thực thi.
 2. **Prefill `<tool_call>\n` không cứu được** — z.ai không honor prefill ổn định, model vẫn có thể bỏ qua.
 
 Đã thử cải thiện: gỡ mâu thuẫn trong `TOOL_SYSTEM_TEMPLATE` (trước đây bắt "ENTIRE response phải là 1 block duy nhất", xung đột với chỉ thị "gửi preamble trước" của Codex → giờ cho phép preamble nhưng bắt buộc kèm block). Có tăng tỉ lệ hit nhưng **vẫn hên xui**, không đảm bảo cho production agentic.

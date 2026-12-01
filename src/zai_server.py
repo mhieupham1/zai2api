@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenAI-compatible server backed by chat.z.ai (GLM-5.1) via Playwright.
+OpenAI-compatible server backed by chat.z.ai (GLM-5.4 / GLM-5.3) via Playwright.
 
 Features:
 - Persistent Chromium session (warm browser across requests).
@@ -18,7 +18,7 @@ Run:
 Plug into Cline / Continue / any OpenAI-compatible client:
     base_url:  http://localhost:8088/v1
     api_key:   anything
-    model:     glm-5.1
+    model:     glm-5.3
 """
 
 import asyncio
@@ -41,10 +41,7 @@ import os
 
 DEBUG = os.environ.get("ZAI_DEBUG", "0") == "1"
 
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
-)
+USER_AGENT = zai_client.UA
 
 
 def debug(label: str, payload):
@@ -57,27 +54,115 @@ def debug(label: str, payload):
     print(f"[debug] {label}: {s}", flush=True)
 
 
+class _CaptchaRejected(RuntimeError):
+    """z.ai refused the replayed captcha (its verify token is one-shot)."""
+
+    def __init__(self, error):
+        super().__init__(json.dumps(error, ensure_ascii=False)[:500])
+        self.error = error if isinstance(error, dict) else {}
+
+
+class _TokenExpired(RuntimeError):
+    """The account JWT expired; the caller should switch to a guest session."""
+
+
+# Stealth shim for the capture browser. The Aliyun traceless captcha flags
+# `navigator.webdriver`; real Chrome (channel="chrome") + these patches pass
+# it, while bundled headless Chromium escalates to the PUZZLE slider.
+STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+window.chrome = window.chrome || {runtime: {}};
+"""
+
+# captcha_error_type values z.ai returns in-stream when it refuses a captcha.
+# The verify token is one-shot, so any of these means "capture again".
+CAPTCHA_ERRORS = {
+    "missing_param", "verify_failed", "expired", "invalid_param", "no_captcha",
+}
+
+CAPTURE_TIMEOUT = int(os.environ.get("ZAI_CAPTURE_TIMEOUT", "90"))
+
+
 class ZaiSession:
-    """Capture-and-replay strategy.
+    """Capture-and-replay strategy for the current z.ai frontend (prod-fe-1.2.5x).
 
-    Mỗi request /v1/* tạo 1 BrowserContext mới, type placeholder để frontend
-    giải captcha → intercept /completions → đọc captcha_verify_param → đóng
-    context → tự POST /completions qua httpx với prompt thật + signature mới.
+    Per request:
+      1. Fresh BrowserContext in the shared browser, seeded with the .env
+         session cookies + JWT, with `last_selected_agent_model` preset.
+      2. Dismiss the announcement dialog and pick the model in the composer
+         menu — a chat created for another model rejects replays with 403.
+      3. Type a placeholder and submit; intercept /api/v2/chat/completions to
+         steal the freshly minted `captcha_verify_param`, then abort it.
+      4. Replay through httpx with the real prompt and a recomputed signature.
+      5. On captcha rejection, capture again and retry. A 403 (model not
+         available) falls back to the default model.
 
-    Lý do dùng fresh context mỗi request: persistent context bị Aliyun
-    Captcha SDK đánh dấu sau vài lần solve liên tiếp → captcha bị reject.
+    A fresh context per request matters: a long-lived one gets flagged by the
+    Aliyun captcha SDK after a few solves.
     """
+
+    OVERLAY = '[data-slot="dialog-overlay"]'
 
     def __init__(self, headless: bool = True):
         self.headless = headless
         self.playwright = None
         self.browser = None
         self.lock = asyncio.Lock()
+        self.guest_mode = False
+
+    @staticmethod
+    def _token_expired() -> bool:
+        exp = zai_client.decode_jwt(zai_client.BEARER).get("exp")
+        return bool(exp) and exp < time.time() + 5
+
+    async def _use_guest(self) -> None:
+        try:
+            token, user_id = await asyncio.to_thread(zai_client.mint_guest_session)
+            if not token:
+                raise RuntimeError("empty guest token")
+            zai_client.set_guest(token, user_id)
+            self.guest_mode = True
+            print("[zai] using guest session (glm-5.3-flash)", flush=True)
+        except Exception as e:
+            print(f"[zai] guest session failed: {type(e).__name__}: {e}", flush=True)
 
     async def start(self):
+        if not zai_client.BEARER:
+            print("[zai] ZAI_BEARER is empty — copy .env.example to .env", flush=True)
+        exp = zai_client.decode_jwt(zai_client.BEARER).get("exp")
+        if exp:
+            left = int(exp - time.time())
+            state = f"{left // 60}m left" if left > 0 else "EXPIRED (run: python fill_env.py <curl-file>)"
+            print(f"[zai] token {state}", flush=True)
+
         self.playwright = await async_playwright().start()
-        self.browser = await self.playwright.chromium.launch(headless=self.headless)
-        print("[zai] browser ready", flush=True)
+        channel = os.environ.get("ZAI_BROWSER_CHANNEL", "chrome").strip() or None
+        args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        try:
+            self.browser = await self.playwright.chromium.launch(
+                headless=self.headless, channel=channel, args=args
+            )
+        except Exception as e:
+            if not channel:
+                raise
+            print(
+                f"[zai] channel={channel} unavailable ({e}); falling back to "
+                f"bundled chromium — captcha will likely escalate to a slider",
+                flush=True,
+            )
+            self.browser = await self.playwright.chromium.launch(
+                headless=self.headless, args=args
+            )
+        print(
+            f"[zai] browser ready (headless={self.headless}, "
+            f"channel={channel or 'bundled'})",
+            flush=True,
+        )
 
     async def stop(self):
         if self.browser:
@@ -91,24 +176,152 @@ class ZaiSession:
             except Exception:
                 pass
 
-    async def _capture_captcha(self) -> dict:
-        """Open fresh context, type "_", intercept /completions, return captcha + metadata.
+    @staticmethod
+    def _token_cookies() -> list[dict]:
+        if not zai_client.BEARER:
+            return []
+        return [
+            {
+                "name": "token",
+                "value": zai_client.BEARER,
+                "domain": domain,
+                "path": "/",
+                "secure": True,
+                "sameSite": "Lax",
+            }
+            for domain in ("chat.z.ai", ".z.ai")
+        ]
 
-        Retry 1 lần nếu page load không thấy #chat-input (network glitch hoặc
-        z.ai phục vụ trang trắng tạm thời). Trên fail cuối, screenshot ra
-        /tmp/zai_capture_fail.png để debug.
+    @staticmethod
+    def _env_cookies() -> list[dict]:
+        out: list[dict] = []
+        for part in (zai_client.COOKIE or "").split(";"):
+            if "=" not in part:
+                continue
+            name, value = part.split("=", 1)
+            name, value = name.strip(), value.strip()
+            if not name or name == "token":
+                continue
+            out.append({
+                "name": name,
+                "value": value,
+                "domain": ".z.ai",
+                "path": "/",
+                "secure": True,
+                "sameSite": "Lax",
+            })
+        return out
+
+    async def _seed_cookies(self, context, include_env: bool = True) -> None:
+        # One at a time: a single stale/invalid cookie shouldn't drop the rest.
+        # Guest sessions get only the token cookie — the .env jar belongs to
+        # the (expired) account session.
+        cookies = self._token_cookies()
+        if include_env:
+            cookies += self._env_cookies()
+        for cookie in cookies:
+            try:
+                await context.add_cookies([cookie])
+            except Exception:
+                pass
+
+    @staticmethod
+    def _model_init_script(model: str) -> str:
+        # Runs before app JS so the composer boots on the requested model
+        # instead of the account default (x-preview-l / GLM-5.4).
+        ui_model = zai_client.to_ui_model(model)
+        return (
+            "try { localStorage.setItem('last_selected_agent_model', "
+            "JSON.stringify([" + json.dumps(ui_model) + "])); } catch (e) {}"
+        )
+
+    async def _dismiss_overlays(self, page) -> None:
+        for _ in range(5):
+            try:
+                present = await page.evaluate(
+                    "(sel) => !!document.querySelector(sel)", self.OVERLAY
+                )
+            except Exception:
+                return
+            if not present:
+                return
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+            try:
+                await page.evaluate(
+                    "(sel) => document.querySelector(sel)?.remove()", self.OVERLAY
+                )
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+
+    async def _select_model(self, page, model: str) -> None:
+        """Pick `model` in the composer menu so the chat is created for it.
+
+        The menu's data-values are not the public API ids: Flash is
+        `x-preview-l` there. Selecting by data-value alone breaks whenever the
+        FE renames an entry, so fall back to clicking the visible label.
         """
-        from urllib.parse import urlparse, parse_qs
+        ui_model = zai_client.to_ui_model(model)
+        label = zai_client.UI_MODEL_LABELS.get(ui_model, ui_model)
+        try:
+            trigger = page.locator('button:has-text("GLM-")').first
+            if not await trigger.is_visible():
+                print("[zai] model selector not visible; keeping preset", flush=True)
+                return
+            await trigger.click(timeout=5000)
+            item = page.locator(
+                f'button[aria-label="model-item"][data-value="{ui_model}"]'
+            ).first
+            try:
+                await item.wait_for(state="visible", timeout=4000)
+                await item.click(timeout=4000)
+            except Exception:
+                print(
+                    f"[zai] data-value {ui_model!r} not found; "
+                    f"clicking label {label!r}",
+                    flush=True,
+                )
+                by_text = page.get_by_text(label, exact=True).first
+                await by_text.wait_for(state="visible", timeout=4000)
+                await by_text.click(timeout=4000)
+            print(f"[zai] selected model {model} (ui={ui_model})", flush=True)
+            await asyncio.sleep(0.4)
+        except Exception as e:
+            print(
+                f"[zai] model select skipped ({type(e).__name__}: {e}); "
+                f"keeping preset",
+                flush=True,
+            )
+
+    async def _capture_captcha(self, model: str | None) -> dict:
+        """Open a fresh context, submit a placeholder, return captcha + metadata.
+
+        `model=None` (guest mode) keeps the UI default and skips model selection.
+        """
+        from urllib.parse import parse_qs, urlparse
 
         last_err: Exception | None = None
-        for attempt in range(2):
-            context = await self.browser.new_context(user_agent=USER_AGENT)
-            await context.add_cookies([{
-                "name": "token", "value": zai_client.BEARER,
-                "domain": "chat.z.ai", "path": "/",
-                "httpOnly": False, "secure": True, "sameSite": "Lax",
-            }])
+        for attempt in range(1, 3):
+            context = await self.browser.new_context(
+                user_agent=zai_client.UA,
+                viewport={"width": 1280, "height": 900},
+                locale="en-US",
+                timezone_id="Asia/Saigon",
+            )
+            await self._seed_cookies(context, include_env=not self.guest_mode)
             page = await context.new_page()
+            scripts = [STEALTH_JS]
+            if model:
+                scripts.append(self._model_init_script(model))
+            for script in scripts:
+                try:
+                    await page.add_init_script(script)
+                except Exception:
+                    pass
 
             captured: dict = {}
             captured_event = asyncio.Event()
@@ -124,25 +337,26 @@ class ZaiSession:
                 try:
                     body = json.loads(req.post_data or "{}")
                 except Exception:
-                    try:
-                        await route.continue_()
-                    except Exception:
-                        pass
-                    return
+                    body = {}
                 if not body.get("captcha_verify_param"):
+                    captured["no_captcha"] = True
+                    captured_event.set()
                     try:
-                        await route.continue_()
+                        await route.abort()
                     except Exception:
                         pass
                     return
                 qs = parse_qs(urlparse(req.url).query)
-                captured["captcha"] = body["captcha_verify_param"]
-                captured["chat_id"] = body.get("chat_id")
-                captured["timestamp"] = qs.get("timestamp", [""])[0]
-                captured["requestId"] = qs.get("requestId", [""])[0]
-                captured["user_id"] = qs.get("user_id", [""])[0]
-                captured["query"] = {k: v[0] for k, v in qs.items()}
-                captured["body"] = body
+                captured.update(
+                    captcha=body["captcha_verify_param"],
+                    chat_id=body.get("chat_id"),
+                    timestamp=qs.get("timestamp", [""])[0],
+                    requestId=qs.get("requestId", [""])[0],
+                    user_id=qs.get("user_id", [""])[0],
+                    query={k: v[0] for k, v in qs.items()},
+                    body=body,
+                    headers=dict(req.headers),
+                )
                 captured_event.set()
                 try:
                     await route.abort()
@@ -151,29 +365,65 @@ class ZaiSession:
 
             try:
                 await page.route("**/api/v2/chat/completions*", on_route)
-                await page.goto("https://chat.z.ai/", wait_until="domcontentloaded", timeout=30000)
-                await page.wait_for_selector("#chat-input", timeout=30000)
-                await page.click("#chat-input")
+                await page.goto(
+                    "https://chat.z.ai/", wait_until="domcontentloaded", timeout=45000
+                )
+                await page.wait_for_selector("#chat-input", timeout=45000)
+                await asyncio.sleep(2.0)
+                await self._dismiss_overlays(page)
+                if model:
+                    await self._select_model(page, model)
+                await self._dismiss_overlays(page)
+
+                try:
+                    await page.click("#chat-input", timeout=15000)
+                except Exception:
+                    await page.focus("#chat-input")
                 await page.fill("#chat-input", "_")
                 await page.press("#chat-input", "Enter")
-                await asyncio.wait_for(captured_event.wait(), timeout=30)
+                await asyncio.wait_for(captured_event.wait(), timeout=CAPTURE_TIMEOUT)
+
+                if not captured.get("captcha"):
+                    raise RuntimeError(
+                        "frontend sent no captcha — the session may have expired; "
+                        "refresh .env with: python fill_env.py <curl-file>"
+                    )
+
+                cookies = await context.cookies()
+                token_now = next(
+                    (
+                        c["value"]
+                        for c in cookies
+                        if c["name"] == "token"
+                        and c["domain"] in ("chat.z.ai", ".z.ai")
+                    ),
+                    None,
+                )
+                # Only persist rotations of the *account* token; a guest
+                # session must not overwrite ZAI_BEARER in .env.
+                if token_now and not self.guest_mode and zai_client.set_bearer(token_now):
+                    print("[zai] persisted rotated token", flush=True)
                 return captured
             except Exception as e:
                 last_err = e
                 print(
-                    f"[zai] capture attempt {attempt+1}/2 failed: {type(e).__name__}: {e}",
+                    f"[zai] capture attempt {attempt}/2 failed: "
+                    f"{type(e).__name__}: {e}",
                     flush=True,
                 )
-                if attempt == 1:
+                if attempt == 2:
                     try:
-                        await page.screenshot(path="/tmp/zai_capture_fail.png", full_page=True)
-                        print("[zai] screenshot saved: /tmp/zai_capture_fail.png", flush=True)
+                        await page.screenshot(
+                            path="/tmp/zai_capture_fail.png", full_page=True
+                        )
+                        print(
+                            "[zai] screenshot saved: /tmp/zai_capture_fail.png",
+                            flush=True,
+                        )
                     except Exception:
                         pass
                     try:
-                        url = page.url
-                        title = await page.title()
-                        print(f"[zai] failed page url={url!r} title={title!r}", flush=True)
+                        print(f"[zai] failed page url={page.url!r}", flush=True)
                     except Exception:
                         pass
             finally:
@@ -184,61 +434,33 @@ class ZaiSession:
 
         raise RuntimeError(f"capture_captcha failed after retries: {last_err}")
 
-    async def chat_stream(self, prompt: str):
-        """Stream z.ai SSE chunks for `prompt` via capture-and-replay."""
-        async with self.lock:
-            print(f"[zai] real prompt ({len(prompt)} chars): {prompt[:120]!r}", flush=True)
+    @staticmethod
+    def _retryable_error(err) -> bool:
+        if not isinstance(err, dict):
+            return False
+        if err.get("captcha_error_type") in CAPTCHA_ERRORS:
+            return True
+        # 403 = model gated for this plan; MODEL_CONCURRENCY_LIMIT = that model
+        # is busy. Both are worth retrying against a different model.
+        return err.get("code") in (403, "MODEL_CONCURRENCY_LIMIT")
 
-            captured = await self._capture_captcha()
-            print(
-                f"[zai] captcha captured ts={captured['timestamp']} "
-                f"req={captured['requestId'][:8]} chat={captured['chat_id']}",
-                flush=True,
+    async def _replay_stream(self, query, headers, body, prompt, attempt):
+        """POST the replay; raises _CaptchaRejected before yielding anything."""
+        raw_tap_path = os.environ.get("ZAI_RAW_TAP")
+        raw_tap = open(raw_tap_path, "a") if raw_tap_path else None
+        chunk_count = 0
+        answer_len = 0
+        pending: list[str] = []
+        decided = False
+
+        if raw_tap:
+            raw_tap.write(
+                f"\n===== attempt={attempt} prompt={prompt[:200]!r} =====\n"
             )
+            raw_tap.flush()
 
-            body = json.loads(json.dumps(captured["body"]))
-            msgs = body.get("messages") or []
-            if msgs and isinstance(msgs[-1], dict):
-                msgs[-1]["content"] = prompt
-            # Prefill: when tools are active, open a <tool_call> block on the
-            # assistant turn so GLM is forced to continue with the JSON instead
-            # of a chatty preamble ("Để tôi xem..."). The opening tag lives in
-            # the prefill, so the model's output starts at the JSON body —
-            # the parser's naked-JSON path picks it up; the trailing
-            # </tool_call> is swallowed as an orphan close.
-            if "<tool_call>" in prompt:
-                msgs.append({"role": "assistant", "content": "<tool_call>\n"})
-            body["signature_prompt"] = prompt
-            body["id"] = str(uuid.uuid4())
-            body["current_user_message_id"] = str(uuid.uuid4())
-            body["current_user_message_parent_id"] = str(uuid.uuid4())
-
-            ts = int(captured["timestamp"])
-            req_id = captured["requestId"]
-            user_id = captured["user_id"]
-            sig = zai_client.compute_signature(req_id, ts, user_id, prompt)
-
-            query = dict(captured["query"])
-            headers = {
-                "accept": "*/*",
-                "accept-language": "en-US",
-                "authorization": f"Bearer {zai_client.BEARER}",
-                "content-type": "application/json",
-                "origin": "https://chat.z.ai",
-                "referer": f"https://chat.z.ai/c/{captured.get('chat_id', '')}",
-                "user-agent": USER_AGENT,
-                "x-fe-version": "prod-fe-1.1.46",
-                "x-region": "overseas",
-                "x-signature": sig,
-            }
-
-            print(f"[zai] replay POST sig={sig[:16]}…", flush=True)
-            raw_tap_path = os.environ.get("ZAI_RAW_TAP")
-            raw_tap = open(raw_tap_path, "a") if raw_tap_path else None
-            if raw_tap:
-                raw_tap.write(f"\n===== prompt={prompt[:200]!r} =====\n")
-                raw_tap.flush()
-            async with httpx.AsyncClient(timeout=180) as client:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=20)) as client:
                 async with client.stream(
                     "POST",
                     "https://chat.z.ai/api/v2/chat/completions",
@@ -246,21 +468,53 @@ class ZaiSession:
                     headers=headers,
                     json=body,
                 ) as resp:
-                    print(f"[zai] replay HTTP {resp.status_code}", flush=True)
                     if resp.status_code != 200:
                         text = (await resp.aread()).decode("utf-8", errors="replace")
-                        print(f"[zai] replay err: {text[:500]}", flush=True)
-                        if raw_tap:
-                            raw_tap.close()
-                        return
-                    chunk_count = 0
-                    answer_buf: list[str] = []
+                        if resp.status_code == 401 or "ACCESS_TOKEN_EXPIRED" in text:
+                            raise _TokenExpired(text[:300])
+                        raise RuntimeError(
+                            f"replay HTTP {resp.status_code}: {text[:500]}"
+                        )
+                    print("[zai] replay HTTP 200", flush=True)
+
                     async for line in resp.aiter_lines():
                         if not line:
                             continue
                         chunk_count += 1
+
+                        # Hold output until the first data line says whether the
+                        # server accepted the captcha (so failures never reach
+                        # the client).
+                        if not decided:
+                            pending.append(line)
+                            if line.startswith("data: "):
+                                payload = line[6:].strip()
+                                if payload == "[DONE]":
+                                    decided = True
+                                else:
+                                    try:
+                                        obj = json.loads(payload)
+                                    except json.JSONDecodeError:
+                                        obj = None
+                                    d = obj.get("data") if isinstance(obj, dict) else None
+                                    if isinstance(d, dict) and "error" in d:
+                                        err = d["error"]
+                                        if self._retryable_error(err):
+                                            raise _CaptchaRejected(err)
+                                        decided = True
+                                    else:
+                                        decided = True
+                            if decided:
+                                for pl in pending:
+                                    yield pl + "\n\n"
+                                pending = []
+                            continue
+
                         if chunk_count <= 3:
-                            print(f"[zai] chunk #{chunk_count}: {line[:200]!r}", flush=True)
+                            print(
+                                f"[zai] chunk #{chunk_count}: {line[:200]!r}",
+                                flush=True,
+                            )
                         if raw_tap and line.startswith("data: "):
                             try:
                                 obj = json.loads(line[6:])
@@ -268,26 +522,195 @@ class ZaiSession:
                                 if isinstance(d, dict) and d.get("phase") == "answer":
                                     delta = d.get("delta_content") or ""
                                     if delta:
-                                        answer_buf.append(delta)
+                                        answer_len += len(delta)
                                         raw_tap.write(delta)
                                         raw_tap.flush()
                             except Exception:
                                 pass
                         yield line + "\n\n"
-                    print(f"[zai] stream done ({chunk_count} lines)", flush=True)
-                    if raw_tap:
-                        full_answer = "".join(answer_buf)
-                        has_tool = "<tool_call>" in full_answer
-                        raw_tap.write(
-                            f"\n----- end (answer_len={len(full_answer)} "
-                            f"has_tool_call={has_tool}) -----\n"
-                        )
-                        raw_tap.close()
+
+                    if not decided and pending:
+                        for pl in pending:
+                            yield pl + "\n\n"
+
+                    print(
+                        f"[zai] stream done ({chunk_count} lines, "
+                        f"answer_len={answer_len})",
+                        flush=True,
+                    )
+        finally:
+            if raw_tap:
+                raw_tap.write(
+                    f"\n----- end (lines={chunk_count}, "
+                    f"answer_len={answer_len}) -----\n"
+                )
+                raw_tap.close()
+
+    async def chat_stream(self, prompt: str, model: str | None = None):
+        """Stream z.ai SSE chunks for `prompt`, retrying captcha/model failures.
+
+        Model order: requested model first, then the other supported ones —
+        free-plan capacity errors and plan gating are per-model. If the account
+        JWT has expired (z.ai has no refresh endpoint), the session falls back
+        to an anonymous guest token and keeps the UI-default model.
+
+        Never raises for expected failures: emits a synthetic z.ai-style error
+        chunk so the format translators can surface it to the client.
+        """
+        async with self.lock:
+            requested = zai_client.normalize_model(model)
+            model_queue = [requested] + [
+                m for m in zai_client.SUPPORTED_MODELS if m != requested
+            ]
+            print(
+                f"[zai] prompt ({len(prompt)} chars, model={requested}): "
+                f"{prompt[:120]!r}",
+                flush=True,
+            )
+            captcha_budget = max(1, int(os.environ.get("ZAI_CAPTCHA_RETRIES", "3")))
+            max_rounds = captcha_budget + 2 * len(model_queue)
+            last_err: Exception | None = None
+
+            if self._token_expired():
+                await self._use_guest()
+
+            try:
+                rounds = 0
+                while model_queue and captcha_budget > 0 and rounds < max_rounds:
+                    rounds += 1
+                    # A long-running server can outlive its JWT; switch to a
+                    # guest session before the capture page rejects the cookie.
+                    if not self.guest_mode and self._token_expired():
+                        await self._use_guest()
+                    zai_model = model_queue[0]
+                    # Guest sessions can't select account-gated models; keep
+                    # whatever the page captured (x-preview-l / GLM-5.2 Max).
+                    capture_model = (
+                        None if self.guest_mode else zai_client.to_ui_model(zai_model)
+                    )
+
+                    captured = await self._capture_captcha(capture_model)
+                    print(
+                        f"[zai] captcha captured ts={captured['timestamp']} "
+                        f"req={captured['requestId'][:8]} chat={captured['chat_id']} "
+                        f"model={captured['body'].get('model')}",
+                        flush=True,
+                    )
+
+                    body = json.loads(json.dumps(captured["body"]))
+                    msgs = body.get("messages") or []
+                    for msg in reversed(msgs):
+                        if isinstance(msg, dict) and msg.get("role") == "user":
+                            msg["content"] = prompt
+                            break
+                    # Prefill a <tool_call> block when tools are active so GLM
+                    # emits the JSON instead of a chatty preamble.
+                    if "<tool_call>" in prompt:
+                        msgs.append({"role": "assistant", "content": "<tool_call>\n"})
+                    body["signature_prompt"] = prompt
+                    body["id"] = str(uuid.uuid4())
+                    body["current_user_message_id"] = str(uuid.uuid4())
+                    body["current_user_message_parent_id"] = str(uuid.uuid4())
+                    if capture_model is not None:
+                        # z.ai accepts the composer data-value, not our public id.
+                        body["model"] = capture_model
+
+                    ts = int(captured["timestamp"])
+                    req_id = captured["requestId"]
+                    user_id = captured["user_id"] or zai_client.USER_ID
+                    sig = zai_client.compute_signature(req_id, ts, user_id, prompt)
+
+                    query = dict(captured["query"])
+                    if zai_client.BEARER:
+                        query["token"] = zai_client.BEARER
+                    # The query blob is browser telemetry; keep it consistent
+                    # with the prompt that was actually signed.
+                    query["signature_timestamp"] = str(ts)
+
+                    h = captured.get("headers") or {}
+                    # Prefer the cookie jar the browser used for this capture
+                    # (it carries the freshly rotated token); fall back to .env.
+                    cookie_header = h.get("cookie") or ""
+                    if not cookie_header:
+                        cookie_header = f"token={zai_client.BEARER}"
+                        if zai_client.COOKIE and not self.guest_mode:
+                            cookie_header += f"; {zai_client.COOKIE}"
+                    headers = {
+                        "accept": "*/*",
+                        "accept-language": "en-US",
+                        "authorization": f"Bearer {zai_client.BEARER}",
+                        "content-type": "application/json",
+                        "cookie": cookie_header,
+                        "origin": "https://chat.z.ai",
+                        "referer": f"https://chat.z.ai/c/{captured.get('chat_id', '')}",
+                        "user-agent": zai_client.UA,
+                        "x-device-id": h.get("x-device-id", zai_client.DEVICE_ID),
+                        "x-fe-version": h.get("x-fe-version", zai_client.FE_VERSION),
+                        "x-region": h.get("x-region", zai_client.REGION),
+                        "x-signature": sig,
+                    }
+
+                    print(f"[zai] replay POST sig={sig[:16]}…", flush=True)
+                    try:
+                        async for line in self._replay_stream(
+                            query, headers, body, prompt, rounds
+                        ):
+                            yield line
+                        return
+                    except _TokenExpired as e:
+                        if self.guest_mode:
+                            raise
                         print(
-                            f"[zai] answer_len={len(full_answer)} "
-                            f"has_tool_call={has_tool}",
+                            f"[zai] account token expired ({e}); "
+                            f"switching to guest session",
                             flush=True,
                         )
+                        await self._use_guest()
+                        continue
+                    except _CaptchaRejected as e:
+                        last_err = e
+                        code = e.error.get("code")
+                        if code == "MODEL_CONCURRENCY_LIMIT" and self.guest_mode:
+                            # Guest captures keep the page's default model, so
+                            # swapping the queue entry wouldn't change the
+                            # replay body — just retry the capture.
+                            captcha_budget -= 1
+                            print(
+                                f"[zai] {code} (guest); "
+                                f"{captcha_budget} retries left",
+                                flush=True,
+                            )
+                        elif code in (403, "MODEL_CONCURRENCY_LIMIT"):
+                            model_queue.pop(0)
+                            print(
+                                f"[zai] {code} for {zai_model}; "
+                                f"{'trying next model' if model_queue else 'no models left'}",
+                                flush=True,
+                            )
+                        else:
+                            captcha_budget -= 1
+                            print(
+                                f"[zai] captcha rejected ({e}); "
+                                f"{captcha_budget} retries left",
+                                flush=True,
+                            )
+            except Exception as e:
+                last_err = e
+
+            print(f"[zai] giving up: {last_err}", flush=True)
+            err = (
+                last_err.error
+                if isinstance(last_err, _CaptchaRejected)
+                else {"code": "ZAI_UPSTREAM_ERROR", "detail": str(last_err)[:500]}
+            )
+            if self.guest_mode:
+                err.setdefault("session", "guest")
+            yield (
+                "data: "
+                + json.dumps({"data": {"error": err, "done": True}}, ensure_ascii=False)
+                + "\n\n"
+            )
+            yield "data: [DONE]\n\n"
 
 
 # ---------- Tool calling: prompt template + parser ----------
@@ -355,7 +778,7 @@ def build_tool_system_prompt(tools: list[dict]) -> str:
 # Match a complete <tool_call>...</tool_call> block (DOTALL so newlines inside JSON work)
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 
-# GLM-5.1 sometimes emits a raw {"name": ..., "arguments": ...} object instead of
+# GLM sometimes emits a raw {"name": ..., "arguments": ...} object instead of
 # wrapping it in <tool_call>. Detect that so the call still routes correctly.
 NAKED_TOOL_START = re.compile(r'\{\s*"name"\s*:')
 
@@ -564,7 +987,7 @@ class ContentStreamParser:
             # the prompt, so the model's output ends with a lone closing tag after
             # the JSON. Swallow it like an orphan </think>.
             tool_close_idx = self.buf.find(self.TOOL_CLOSE) if self.has_tools else -1
-            # Naked JSON fallback: GLM-5.1 sometimes emits {"name":..,"arguments":..}
+            # Naked JSON fallback: GLM sometimes emits {"name":..,"arguments":..}
             # without the <tool_call> wrapper. Scan for that pattern when tools enabled.
             naked_idx = -1
             if self.has_tools:
@@ -702,7 +1125,7 @@ async def translate_stream(
             return make_openai_chunk(completion_id, model, reasoning=value)
         return make_openai_chunk(completion_id, model, tool_calls=[value])
 
-    async for raw in session.chat_stream(prompt):
+    async for raw in session.chat_stream(prompt, model):
         text = leftover + raw
         events = text.split("\n\n")
         leftover = events.pop()
@@ -759,7 +1182,7 @@ async def translate_stream(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    session = ZaiSession(headless=True)
+    session = ZaiSession(headless=os.environ.get("ZAI_HEADLESS", "1") != "0")
     await session.start()
     app.state.session = session
     try:
@@ -776,7 +1199,8 @@ async def models():
     return {
         "object": "list",
         "data": [
-            {"id": "glm-5.1", "object": "model", "created": int(time.time()), "owned_by": "z.ai"},
+            {"id": m, "object": "model", "created": int(time.time()), "owned_by": "z.ai"}
+            for m in zai_client.SUPPORTED_MODELS
         ],
     }
 
@@ -785,7 +1209,7 @@ async def models():
 async def chat_completions(req: Request):
     body = await req.json()
     messages = body.get("messages", [])
-    model = body.get("model", "glm-5.1")
+    model = zai_client.normalize_model(body.get("model"))
     stream = bool(body.get("stream", False))
     tools = body.get("tools") or None
 
@@ -1061,7 +1485,7 @@ async def translate_stream_anthropic(
             stop_reason = "tool_use"
         return out
 
-    async for raw in session.chat_stream(prompt):
+    async for raw in session.chat_stream(prompt, model):
         text = leftover + raw
         events = text.split("\n\n")
         leftover = events.pop()
@@ -1140,7 +1564,7 @@ async def translate_stream_anthropic(
 async def messages_endpoint(req: Request):
     body = await req.json()
     messages = body.get("messages", [])
-    model = body.get("model", "glm-5.1")
+    model = zai_client.normalize_model(body.get("model"))
     stream = bool(body.get("stream", False))
     system = body.get("system")
     raw_tools = body.get("tools") or []
@@ -1628,7 +2052,7 @@ async def responses_stream(
         parser = ContentStreamParser(has_tools=has_tools)
         leftover = ""
 
-        async for raw in session.chat_stream(prompt):
+        async for raw in session.chat_stream(prompt, model):
             text = leftover + raw
             events = text.split("\n\n")
             leftover = events.pop()
@@ -1715,10 +2139,11 @@ async def responses_endpoint(req: Request):
         "tools": len(body.get("tools") or []),
     })
 
-    model = body.get("model", "glm-5.1")
+    model = zai_client.normalize_model(body.get("model"))
     instructions = body.get("instructions")
     input_data = body.get("input", "")
-    stream = bool(body.get("stream", True))
+    # OpenAI Responses API defaults stream to false; only stream when asked.
+    stream = bool(body.get("stream", False))
     tools_responses = body.get("tools") or []
 
     messages = responses_input_to_messages(input_data, instructions)
@@ -1742,7 +2167,7 @@ async def responses_endpoint(req: Request):
     tool_calls: list[dict] = []
     parser = ContentStreamParser(has_tools=has_tools)
 
-    async for raw in session.chat_stream(prompt):
+    async for raw in session.chat_stream(prompt, model):
         for ev in (raw).split("\n\n"):
             for line in ev.split("\n"):
                 if not line.startswith("data: "):
@@ -1765,6 +2190,14 @@ async def responses_endpoint(req: Request):
                             text_parts.append(value)
                         elif kind == "tool_call":
                             tool_calls.append(value)
+
+    # The parser holds back a tail that could be a partial tag; without this
+    # flush the last few characters of the answer are silently dropped.
+    for kind, value in parser.flush():
+        if kind == "text":
+            text_parts.append(value)
+        elif kind == "tool_call":
+            tool_calls.append(value)
 
     output = []
     if text_parts:
